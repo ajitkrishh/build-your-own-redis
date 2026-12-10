@@ -1,11 +1,13 @@
 import socket
 import threading
 import time
+from argparse import ArgumentParser, Namespace
 from typing import Any
-from .util import decode_resp, encode_resp
+
+from .rdb import load_rdb
+from .util import decode_resp, encode_resp_array, encode_resp_bulk
 
 _expired = object()
-
 
 class RedisValue:
     def __init__(self, val: str, expiry_ms: str | int | None = None) -> None:
@@ -20,62 +22,101 @@ class RedisValue:
         return self.value
 
 
-data_dict: dict[str, RedisValue] = {}
-lock = threading.Lock()
+class MiniRedisServer:
 
+    def __init__(self, config:Namespace) -> None:
+        self._server = socket.create_server((config.host, config.port), reuse_port=True)
+        self._data_dict: dict[str, RedisValue|list[Any]] = {}
+        self._dir = config.dir
+        self._dbfilename = config.dbfilename
+        self._lock = threading.Lock()
 
-def handle_client(conn: socket.socket, addr: socket.AddressInfo) -> None:
-    with conn:
+    def start(self):
+        file = load_rdb(self._dir + f"/{self._dbfilename}")
+        self._data_dict = {k: RedisValue(v[0],v[1]) for k,v in file.items()}
         while True:
-            raw = conn.recv(4096)
-            if not raw:
-                break
+            conn, addr = self._server.accept()
+            thread = threading.Thread(target=self.handle_client, args=(conn, addr), daemon=True)
+            thread.start()
 
-            commands_list = decode_resp(raw.decode("utf-8"))
-            for args in commands_list:
-                if not args:
-                    continue
+    def handle_client(self, conn: socket.socket, addr: socket.AddressInfo) -> None:
+        with conn:
+            while True:
+                raw = conn.recv(4096)
+                if not raw:
+                    break
 
-                cmd = args[0].lower()
+                commands_list = decode_resp(raw.decode("utf-8"))
+                # print(commands_list)
+                # print(self._data_dict)
+                for args in commands_list:
+                    if not args:
+                        continue
 
-                if cmd == "ping":
-                    conn.sendall(b"+PONG\r\n")
+                    cmd = args[0].lower()
 
-                elif cmd == "echo" and len(args) > 1:
-                    conn.sendall(encode_resp(args[1]))
+                    if cmd == "ping":
+                        conn.sendall(b"+PONG\r\n")
 
-                elif cmd == "get" and len(args) > 1:
-                    key = args[1]
-                    with lock:
-                        entry = data_dict.get(key)
+                    elif cmd == "echo" and len(args) > 1:
+                        conn.sendall(encode_resp_bulk(args[1]))
+
+                    elif cmd == "rpush":
+                        list_name, vals = args[1], args[2:]
+                        list_val = self._data_dict.get(list_name)
+                        if list_val and isinstance(list_val, list):
+                            with self._lock:
+                                self._data_dict[list_name].extend(vals)
+                        else:
+                            with self._lock:
+                                self._data_dict[list_name] = vals
+                        conn.sendall(encode_resp_bulk(len(self._data_dict[list_name])))
+
+                    elif cmd == "get" and len(args) > 1:
+                        key = args[1]
+                        entry = self._data_dict.get(key)
                         val = entry() if entry is not None else None
-                        if val is _expired:
-                            del data_dict[key]
-                            val = None
-                    conn.sendall(encode_resp(val))
+                        # check in rdb
+                        with self._lock:
+                            if val is _expired:
+                                del self._data_dict[key]
+                                val = None
+                        conn.sendall(encode_resp_bulk(val))
 
-                elif cmd == "set" and len(args) > 2:
-                    key, val = args[1], args[2]
-                    expiry_ms = None
-                    if len(args) >= 5:
-                        opt = args[3].lower()
-                        if opt == "px":
-                            expiry_ms = int(args[4])
-                        elif opt == "ex":
-                            expiry_ms = int(args[4]) * 1000
+                    elif cmd == "set" and len(args) > 2:
+                        key, val = args[1], args[2]
+                        expiry_ms = None
+                        if len(args) >= 5:
+                            opt = args[3].lower()
+                            if opt == "px":
+                                expiry_ms = int(args[4])
+                            elif opt == "ex":
+                                expiry_ms = int(args[4]) * 1000
 
-                    with lock:
-                        data_dict[key] = RedisValue(val, expiry_ms)
-                    conn.sendall(b"+OK\r\n")
+                        with self._lock:
+                            self._data_dict[key] = RedisValue(val, expiry_ms)
+                        conn.sendall(b"+OK\r\n")
 
+                    elif cmd == "config":
+                        arg1, arg2 = args[1].lower(), args[2]
+                        if arg1 == "get" and arg2 == "dir":
+                            print(self._dir, "====>>>")
+                            conn.sendall(encode_resp_array(["dir", self._dir]))
+
+                    elif cmd == "keys":
+                        pattern = args[1]
+                        if pattern == "*":
+                            conn.sendall(encode_resp_array(self._data_dict.keys()))
 
 def main() -> None:
-    server_socket = socket.create_server(("localhost", 6379), reuse_port=True)
-    while True:
-        conn, addr = server_socket.accept()
-        thread = threading.Thread(target=handle_client, args=(conn, addr), daemon=True)
-        thread.start()
-
+    parser = ArgumentParser(description="Process Redis's config settings.")
+    parser.add_argument("--host", default="localhost")
+    parser.add_argument("--port", type=int, default=6379)
+    parser.add_argument("--dir", default=".", help="the path to the directory where the RDB file is stored")
+    parser.add_argument("--dbfilename", default="myredis", help="the name of the RDB file")
+    config = parser.parse_args()
+    my_redis = MiniRedisServer(config)
+    my_redis.start()
 
 if __name__ == "__main__":
     main()

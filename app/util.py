@@ -33,7 +33,15 @@ def decode_resp(data: str) -> list[list[str]]:
     return commands
 
 
-def encode_resp(data: str | None) -> bytes:
+def encode_resp_bulk(data: str | None) -> bytes:
     if data is not None:
         return f"${len(data)}\r\n{data}\r\n".encode("utf-8")
     return b"$-1\r\n"
+
+def encode_resp_array(data: list[bytes | None] | None) -> bytes:
+    if data is None:
+        return b"*-1\r\n"
+
+    header = f"*{len(data)}\r\n".encode("ascii")
+    body = b"".join(encode_resp_bulk(val) for val in data)
+    return header + body
