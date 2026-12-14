@@ -3,9 +3,11 @@ import threading
 import time
 from argparse import ArgumentParser, Namespace
 from typing import Any
+from pathlib import Path
 
 from .rdb import load_rdb
 from .util import decode_resp, encode_resp_array, encode_resp_bulk
+from .helper_class import AOF
 
 _expired = object()
 
@@ -30,6 +32,7 @@ class MiniRedisServer:
         self._dir = config.dir
         self._dbfilename = config.dbfilename
         self._lock = threading.Lock()
+        self.aof_config = AOF(config)
 
     def start(self):
         file = load_rdb(self._dir + f"/{self._dbfilename}")
@@ -95,13 +98,23 @@ class MiniRedisServer:
 
                         with self._lock:
                             self._data_dict[key] = RedisValue(val, expiry_ms)
+                            self.aof_config.append_cmd(encode_resp_array(commands_list[0]))
                         conn.sendall(b"+OK\r\n")
 
                     elif cmd == "config":
                         arg1, arg2 = args[1].lower(), args[2]
-                        if arg1 == "get" and arg2 == "dir":
-                            print(self._dir, "====>>>")
-                            conn.sendall(encode_resp_array(["dir", self._dir]))
+                        if arg1 == "get":
+                            match arg2:
+                                case "dir":
+                                    conn.sendall(encode_resp_array([arg2, self._dir]))
+                                case "appendonly":
+                                    conn.sendall(encode_resp_array([arg2, self.aof_config._is_enabled]))
+                                case "appenddirname":
+                                    conn.sendall(encode_resp_array([arg2, self.aof_config._dir]))
+                                case "appendfilename":
+                                    conn.sendall(encode_resp_array([arg2, self.aof_config._file_name]))
+                                case "appendfsync":
+                                    conn.sendall(encode_resp_array([arg2, self.aof_config._sync_freq]))
 
                     elif cmd == "keys":
                         pattern = args[1]
@@ -112,8 +125,16 @@ def main() -> None:
     parser = ArgumentParser(description="Process Redis's config settings.")
     parser.add_argument("--host", default="localhost")
     parser.add_argument("--port", type=int, default=6379)
-    parser.add_argument("--dir", default=".", help="the path to the directory where the RDB file is stored")
+    parser.add_argument("--dir", default=str(Path.cwd()), help="the path to the directory where the RDB file is stored")
     parser.add_argument("--dbfilename", default="myredis", help="the name of the RDB file")
+
+    # AOF config flags
+    parser.add_argument("--appendonly", default="no", help="the name of the RDB file")
+    parser.add_argument("--appenddirname", default="appendonlydir", help="the name of the RDB file")
+    parser.add_argument("--appendfilename", default="appendonly.aof", help="the name of the RDB file")
+    parser.add_argument("--appendfsync", default="everysec", help="the name of the RDB file")
+
+
     config = parser.parse_args()
     my_redis = MiniRedisServer(config)
     my_redis.start()
