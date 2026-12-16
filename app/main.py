@@ -36,11 +36,41 @@ class MiniRedisServer:
 
     def start(self):
         file = load_rdb(self._dir + f"/{self._dbfilename}")
-        self._data_dict = {k: RedisValue(v[0],v[1]) for k,v in file.items()}
+        # check for AOF file, if present and AOF is enabled; rewrite on redis
+        if self.aof_config._is_enabled:
+           aof_dir = self.aof_config._dir
+           if aof_dir.exists():
+               self.load_from_aof(self.aof_config)
+
+        # adb takes precedence over aof
+        data_from_rdb = {k: RedisValue(v[0],v[1]) for k,v in file.items()}
+        self._data_dict.update(data_from_rdb)
         while True:
             conn, addr = self._server.accept()
             thread = threading.Thread(target=self.handle_client, args=(conn, addr), daemon=True)
             thread.start()
+
+    def load_from_aof(self, aof_config):
+        file = aof_config.get_file_from_manifest()
+        with open(file, "rb") as f:
+            commands = decode_resp( f.read().decode("utf-8"))
+            for cmd in commands:
+                self.set_value(cmd)
+
+    def set_value(self, vals):
+        print(vals)
+        key, val = vals[1], vals[2]
+        expiry_ms = None
+        if len(vals) >= 5:
+            opt = vals[3].lower()
+            if opt == "px":
+                expiry_ms = int(vals[4])
+            elif opt == "ex":
+                expiry_ms = int(vals[4]) * 1000
+
+        with self._lock:
+            self._data_dict[key] = RedisValue(val, expiry_ms)
+
 
     def handle_client(self, conn: socket.socket, addr: socket.AddressInfo) -> None:
         with conn:
@@ -87,18 +117,8 @@ class MiniRedisServer:
                         conn.sendall(encode_resp_bulk(val))
 
                     elif cmd == "set" and len(args) > 2:
-                        key, val = args[1], args[2]
-                        expiry_ms = None
-                        if len(args) >= 5:
-                            opt = args[3].lower()
-                            if opt == "px":
-                                expiry_ms = int(args[4])
-                            elif opt == "ex":
-                                expiry_ms = int(args[4]) * 1000
-
-                        with self._lock:
-                            self._data_dict[key] = RedisValue(val, expiry_ms)
-                            self.aof_config.append_cmd(encode_resp_array(commands_list[0]))
+                        self.set_value(args)
+                        self.aof_config.append_cmd(encode_resp_array(commands_list[0]))
                         conn.sendall(b"+OK\r\n")
 
                     elif cmd == "config":
@@ -110,7 +130,7 @@ class MiniRedisServer:
                                 case "appendonly":
                                     conn.sendall(encode_resp_array([arg2, self.aof_config._is_enabled]))
                                 case "appenddirname":
-                                    conn.sendall(encode_resp_array([arg2, self.aof_config._dir]))
+                                    conn.sendall(encode_resp_array([arg2, self.aof_config._dir.name]))
                                 case "appendfilename":
                                     conn.sendall(encode_resp_array([arg2, self.aof_config._file_name]))
                                 case "appendfsync":
